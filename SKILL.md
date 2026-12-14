@@ -67,13 +67,15 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 
 ## 3. Sculta-Pipe Language Reference
 
-- **Syntax:** `name = expr | op | op` (multi-line `|` supported). Assign edits back to a part, e.g. `plate = plate | cut(tool)`. A standalone mesh becomes `result` only when there are no named parts. Assign mesh lists or use `part = union([...])`.
+- **Syntax:** `name = expr | op | op`. A statement carries on over a line break when the line ends with an operator or the next line starts with `|`, `+`, `*`, `/`, `%`, a comparison, `and` or `or` (not `-`, which may start a new statement). Assign edits back to a part, e.g. `plate = plate | cut(tool)`. A standalone mesh becomes `result` only when there are no named parts. Assign mesh lists or use `part = union([...])`.
 - **Comments** start with `#` and run to the end of the line. Use `//` for floor division. Block comments (`/* */`) are unsupported.
 - **Parametric helpers:**
   - Persistent scalars across MCP `eval` calls (`m = 2.0`, `h = 8.0`; rolled back by `tx`).
   - Macros: `def name(p1, p2=default) = expr`
-  - List comprehensions: `[expr for i in range(n)]` (`range(stop)`, `range(start, stop)`, `range(start, stop, step)`).
-  - A list of meshes acts as its boolean union wherever a mesh is expected: `[cyl(0.1, 1, at=(i, 0, 0)) for i in range(5)] | flat()`, `union([a, b, c])`, `plate | cut(_holes)` with `_holes` a list of different cutters.
+  - List comprehensions: `[expr for i in range(n)]` (`range(stop)`, `range(start, stop)`, `range(start, stop, step)`). Several `for` clauses nest left to right and a later one may use an earlier variable (`[e for i in range(4) for j in range(i)]`); `if` clauses filter (`[e for i in range(n) if rand(i, 7) < 0.7]`).
+  - Comparisons `< <= > >= == !=` (chained as in Python: `0 < x <= 1`) and `and`, `or`, `not` give booleans, for `if` filters.
+  - Budgets: one evaluation may make 2048 macro calls and 8192 loop steps. `limits(macro_calls=N, comp_steps=N)` raises them, up to 65536.
+  - A list of meshes (lists inside it are flattened) acts as its boolean union wherever a mesh is expected: `[cyl(0.1, 1, at=(i, 0, 0)) for i in range(5)] | flat()`, `union([a, b, c])`, `plate | cut(_holes)` with `_holes` a list of different cutters.
   - With three placements in `inst(_part, at=..., scale=...)`, use `scale=[(1,2,3)]` for one shared XYZ scale or `scale=[(1,1,1),(2,2,2),(3,3,3)]` for three different sizes. A flat triple of unequal numbers is ambiguous.
   - Local mesh helpers: `_tmp = ...` stays local to the script and is excluded from `scene.parts` and `scene: true` exports.
   - Delete named part: `del("name")`.
@@ -179,6 +181,23 @@ _head = cyl(0.7, 0.4, segs=6, z0=0)
 _shank = thread(0.32, 0.42, 0.16, 6) | align_z0(0.38)
 bolt = _head | add(_shank)
   | mat("titanium", color=(0.74, 0.78, 0.84), metallic=0.92, roughness=0.22)
+```
+
+### Dry Desert Shrub (Nested Loops, Filters, Continued Lines)
+```sculta
+SEED = 1
+N = 40
+def T(i) = 2 * pi * rand(i, SEED)
+def S(i) = 0.1 + 0.45 * rand(i, SEED + 1)
+def H(i) = (0.3 + 0.5 * rand(i, SEED + 2))
+  * (1 - 0.4 * rand(i, SEED + 1))
+def tip(i, f) = (f * S(i) * cos(T(i)), f * S(i) * sin(T(i)), f * H(i))
+stems = [tube([(0, 0, -0.05), tip(i, 0.5), tip(i, 1.0)], r=0.006) for i in range(N)]
+  | mat("wood", color=(0.45, 0.41, 0.36), roughness=0.9)
+def leaf(i, f, r) = icosphere(r, subdiv=0) | move(f * S(i) * cos(T(i)), f * S(i) * sin(T(i)), f * H(i))
+leaves = [leaf(i, 0.8 + 0.1 * k, 0.02 + 0.01 * k)
+          for i in range(N) for k in range(3) if rand(i * 3 + k, SEED + 9) < 0.7]
+  | mat("leaf", color=(0.46, 0.47, 0.36), roughness=0.85)
 ```
 
 ### Ceramic Mug (Shell + Arc Handle)

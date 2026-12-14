@@ -2,15 +2,22 @@
 # Constrains Sculta-Pipe syntax. The evaluator checks names, arguments and geometry.
 
 root       ::= ws-nl (stmt (nl stmt)*)? ws-nl ("#" [^\n]*)?
-stmt       ::= def-stmt | ident ws "=" ws expr | expr
-def-stmt   ::= "def" [ \t]+ ident ws "(" ws-nl param-list? ws-nl ")" ws "=" ws expr
+stmt       ::= def-stmt | ident ws "=" ws-nl expr | expr
+def-stmt   ::= "def" [ \t]+ ident ws "(" ws-nl param-list? ws-nl ")" ws "=" ws-nl expr
 param-list ::= param (ws-nl "," ws-nl param)* (ws-nl ",")?
 param      ::= ident (ws "=" ws expr)?
-expr       ::= add-expr (ws-nl "|" ws pipe-call)*
+# A statement carries on over a line break after a binary operator, or before one that starts the
+# next line (but not before "-" or "//").
+expr       ::= or-expr (ws-nl "|" ws-nl pipe-call)*
 pipe-call  ::= pipe-op "(" ws-nl arg-list? ws-nl ")"
 
-add-expr   ::= mul-expr (ws ("+" | "-") ws mul-expr)*
-mul-expr   ::= unary-expr (ws ("*" | "//" | "/" | "%") ws unary-expr)*
+or-expr    ::= and-expr ([ \t\r\n]+ "or" [ \t\r\n]+ and-expr)*
+and-expr   ::= not-expr ([ \t\r\n]+ "and" [ \t\r\n]+ not-expr)*
+not-expr   ::= "not" ([ \t]+ not-expr | tuple-or-paren) | cmp-expr
+cmp-expr   ::= add-expr (ws-nl cmp-op ws-nl add-expr)*
+cmp-op     ::= "<=" | ">=" | "==" | "!=" | "<" | ">"
+add-expr   ::= mul-expr (ws-nl "+" ws-nl mul-expr | ws "-" ws-nl mul-expr)*
+mul-expr   ::= unary-expr (ws-nl ("*" | "/" | "%") ws-nl unary-expr | ws "//" ws-nl unary-expr)*
 unary-expr ::= ("+" | "-") ws unary-expr | atom
 
 atom       ::= call
@@ -26,7 +33,9 @@ arg        ::= (ident ws "=" ws)? expr
 
 tuple-or-paren ::= "(" ws-nl (expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl ")"
 list-lit       ::= "[" ws-nl (list-comp | expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl "]"
-list-comp      ::= expr [ \t\r\n]+ "for" [ \t\r\n]+ comp-targets [ \t\r\n]+ "in" [ \t\r\n]+ ("range" "(" ws-nl range-args ws-nl ")" | expr)
+list-comp      ::= expr comp-for (comp-for | comp-if)*
+comp-for       ::= [ \t\r\n]+ "for" [ \t\r\n]+ comp-targets [ \t\r\n]+ "in" [ \t\r\n]+ ("range" "(" ws-nl range-args ws-nl ")" | expr)
+comp-if        ::= [ \t\r\n]+ "if" [ \t\r\n]+ expr
 comp-targets   ::= ident (ws "," ws ident)* | "(" ws-nl ident (ws-nl "," ws-nl ident)* (ws-nl ",")? ws-nl ")"
 range-args     ::= expr (ws-nl "," ws-nl expr (ws-nl "," ws-nl expr)?)?
 
