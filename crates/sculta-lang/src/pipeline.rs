@@ -42,6 +42,12 @@ enum Tok {
     Percent,
     Slash,
     SlashSlash,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    EqEq,
+    NotEq,
     Newline,
     Eof,
 }
@@ -65,9 +71,59 @@ impl Tok {
             Tok::Percent => "'%'".into(),
             Tok::Slash => "'/'".into(),
             Tok::SlashSlash => "'//'".into(),
+            Tok::Lt => "'<'".into(),
+            Tok::Le => "'<='".into(),
+            Tok::Gt => "'>'".into(),
+            Tok::Ge => "'>='".into(),
+            Tok::EqEq => "'=='".into(),
+            Tok::NotEq => "'!='".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
         }
+    }
+}
+
+/// Whether a line break before `chars[i]` (the next line's first character) continues the statement:
+/// the previous token is a binary operator, or the next line starts with one. A leading `-` does not
+/// continue (it may be a new statement's sign), nor does a leading `//` (the comment error stays).
+fn continues_line(chars: &[char], i: usize, prev: Option<&Tok>) -> bool {
+    let trailing_op = matches!(
+        prev,
+        Some(
+            Tok::Plus
+                | Tok::Minus
+                | Tok::Star
+                | Tok::Slash
+                | Tok::SlashSlash
+                | Tok::Percent
+                | Tok::Lt
+                | Tok::Le
+                | Tok::Gt
+                | Tok::Ge
+                | Tok::EqEq
+                | Tok::NotEq
+                | Tok::Eq
+                | Tok::Pipe
+        )
+    ) || matches!(prev, Some(Tok::Ident(s)) if s == "and" || s == "or" || s == "not");
+    if trailing_op {
+        return true;
+    }
+    let next = chars[i];
+    let after = chars.get(i + 1).copied();
+    let word_follows = |w: &str| {
+        let n = w.len();
+        chars.len() >= i + n
+            && chars[i..i + n].iter().copied().eq(w.chars())
+            && chars.get(i + n).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+    };
+    match next {
+        '+' | '*' | '%' | '<' | '>' => true,
+        '/' => after != Some('/'),
+        '=' | '!' => after == Some('='),
+        'a' => word_follows("and"),
+        'o' => word_follows("or"),
+        _ => false,
     }
 }
 
@@ -115,7 +171,10 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                         break;
                     }
                 }
-                if i < chars.len() && chars[i] == '|' {
+                // A statement also carries on over a line break when the line ends with a binary
+                // operator (`a = b +`) or the next one starts with one (`  + c`, `  and d`): long
+                // sums and macro bodies can wrap without brackets.
+                if i < chars.len() && (chars[i] == '|' || continues_line(&chars, i, out.last().map(|(t, _)| t))) {
                     continue;
                 }
                 out.push((Tok::Newline, line));
@@ -148,8 +207,28 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '=' => {
-                out.push((Tok::Eq, line));
-                i += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::EqEq, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Eq, line));
+                    i += 1;
+                }
+            }
+            '<' | '>' => {
+                let or_equal = i + 1 < chars.len() && chars[i + 1] == '=';
+                let tok = match (c, or_equal) {
+                    ('<', false) => Tok::Lt,
+                    ('<', true) => Tok::Le,
+                    ('>', false) => Tok::Gt,
+                    _ => Tok::Ge,
+                };
+                out.push((tok, line));
+                i += if or_equal { 2 } else { 1 };
+            }
+            '!' if i + 1 < chars.len() && chars[i + 1] == '=' => {
+                out.push((Tok::NotEq, line));
+                i += 2;
             }
             '|' => {
                 out.push((Tok::Pipe, line));
@@ -275,6 +354,15 @@ pub(crate) enum Val {
 }
 
 impl Val {
+    /// A number for an arithmetic operator: a comparison counts as 1 or 0 there, as in Python
+    /// (`0.25 * (k == 1)`). Elsewhere (a point, `sum`, an argument) a boolean is still refused.
+    fn as_arith_num(&self, ctx: &str) -> Result<f64, String> {
+        match self {
+            Val::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            other => other.as_num(ctx),
+        }
+    }
+
     pub(crate) fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
             Val::Num(n) => Ok(*n),
@@ -397,8 +485,64 @@ impl Val {
 const MAX_PARSE_DEPTH: usize = 128;
 const MAX_BATCH_POINTS: usize = 512;
 
+/// `l op r` for a comparison token.
+fn compare_vals(op: &Tok, l: &Val, r: &Val, ctx: &str) -> Result<bool, String> {
+    let text = |v: &Val| match v {
+        Val::Str(s) | Val::BareAxis(s) => Some(s.clone()),
+        _ => None,
+    };
+    if let (Tok::EqEq | Tok::NotEq, Some(a), Some(b)) = (op, text(l), text(r)) {
+        return Ok((a == b) == (*op == Tok::EqEq));
+    }
+    if let (Tok::EqEq | Tok::NotEq, Val::Bool(a), Val::Bool(b)) = (op, l, r) {
+        return Ok((a == b) == (*op == Tok::EqEq));
+    }
+    let (a, b) = match (l, r) {
+        (Val::Num(a), Val::Num(b)) => (*a, *b),
+        _ => {
+            return Err(format!(
+                "{ctx}: compares two numbers (or, with == and !=, two strings or two booleans)"
+            ))
+        }
+    };
+    Ok(match op {
+        Tok::Lt => a < b,
+        Tok::Le => a <= b,
+        Tok::Gt => a > b,
+        Tok::Ge => a >= b,
+        Tok::EqEq => a == b,
+        _ => a != b,
+    })
+}
+
 /// Every item of a non-empty list as a mesh (a list piped or passed where a mesh is expected).
+/// Lists inside the list are flattened: `[leaves(i) for i in range(n)]`, where each `leaves(i)` is a
+/// list of meshes, is all of their meshes.
 fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
+    fn flatten(items: Vec<Val>, out: &mut Vec<Val>, depth: usize, ctx: &str) -> Result<(), String> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err(format!("{ctx}: lists nested too deeply"));
+        }
+        for v in items {
+            match v {
+                Val::List(inner) => flatten(inner, out, depth + 1, ctx)?,
+                other => {
+                    out.push(other);
+                    if out.len() > MAX_BATCH_POINTS {
+                        return Err(format!("{ctx}: list of more than {MAX_BATCH_POINTS} meshes exceeds limit"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    let items = if items.iter().any(|v| matches!(v, Val::List(_))) {
+        let mut flat = Vec::new();
+        flatten(items, &mut flat, 0, ctx)?;
+        flat
+    } else {
+        items
+    };
     if items.is_empty() {
         return Err(format!("{ctx}: expected mesh, got an empty list"));
     }
@@ -423,6 +567,9 @@ const MAX_COMP_ITERS: usize = 512;
 const MAX_TOTAL_COMP_STEPS: usize = 8192;
 const MAX_MACRO_DEPTH: usize = 16;
 const MAX_MACRO_CALLS: usize = 2048;
+/// The most `limits(...)` may raise the two evaluation budgets to: a script stays bounded when it
+/// comes from an MCP client or a server request.
+const LIMITS_CEILING: usize = 65_536;
 
 /// Count-like arguments must be whole non-negative integers.
 fn whole_count_named(v: f64, param: &str, ctx: &str) -> Result<usize, String> {
@@ -628,6 +775,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "clearance" | "section" => 2,
         "features" | "facts" => 1,
         "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
+        "limits" => 2,
         "undo" => 0,
         "box" => 3,
         "cyl" | "cylinder" | "prism" => 4,
@@ -769,6 +917,7 @@ const CALL_NAMES: &[&str] = &[
     "undo",
     "units",
     "unit",
+    "limits",
     "del",
     "remove",
     "group",
@@ -949,6 +1098,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "name",
         ],
         "units" | "unit" => &["name", "unit"],
+        "limits" => &["macro_calls", "comp_steps"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
@@ -1062,6 +1212,9 @@ struct Parser<'a> {
     depth: usize,
     stmts: usize,
     comp_steps: usize,
+    /// This evaluation's budgets: the defaults, or what `limits(...)` raised them to.
+    max_comp_steps: usize,
+    max_macro_calls: usize,
     join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
@@ -1545,7 +1698,7 @@ impl<'a> Parser<'a> {
         self.enter()?;
         let res = (|| {
             let head_start = self.pos;
-            let mut cur = self.parse_add()?;
+            let mut cur = self.parse_or()?;
             let head_ident = if self.pos == head_start + 1 {
                 if let Tok::Ident(ref id) = self.toks[head_start].0 {
                     Some(id.clone())
@@ -1624,6 +1777,70 @@ impl<'a> Parser<'a> {
         res
     }
 
+    fn is_word(&self, w: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(s) if s == w)
+    }
+
+    /// `a or b`: true when either side is (numbers count as true unless zero).
+    fn parse_or(&mut self) -> Result<Val, String> {
+        let mut lhs = self.parse_and()?;
+        while self.is_word("or") {
+            let line = self.line();
+            self.bump();
+            let rhs = self.parse_and()?;
+            let ctx = format!("line {line}: 'or'");
+            let (a, b) = (lhs.as_bool(&ctx)?, rhs.as_bool(&ctx)?);
+            lhs = Val::Bool(a || b);
+        }
+        Ok(lhs)
+    }
+
+    /// `a and b`: true when both sides are.
+    fn parse_and(&mut self) -> Result<Val, String> {
+        let mut lhs = self.parse_not()?;
+        while self.is_word("and") {
+            let line = self.line();
+            self.bump();
+            let rhs = self.parse_not()?;
+            let ctx = format!("line {line}: 'and'");
+            let (a, b) = (lhs.as_bool(&ctx)?, rhs.as_bool(&ctx)?);
+            lhs = Val::Bool(a && b);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<Val, String> {
+        if self.is_word("not") {
+            let line = self.line();
+            self.bump();
+            self.enter()?;
+            let v = self.parse_not();
+            self.leave();
+            return Ok(Val::Bool(!v?.as_bool(&format!("line {line}: 'not'"))?));
+        }
+        self.parse_compare()
+    }
+
+    /// `a < b`, `<=`, `>`, `>=`, `==`, `!=`. Chains read as in Python: `0 < x <= 1` is
+    /// `0 < x and x <= 1`. Numbers compare by value; `==` and `!=` also compare strings and booleans.
+    fn parse_compare(&mut self) -> Result<Val, String> {
+        let first = self.parse_add()?;
+        if !matches!(self.peek(), Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge | Tok::EqEq | Tok::NotEq) {
+            return Ok(first);
+        }
+        let mut lhs = first;
+        let mut all = true;
+        while matches!(self.peek(), Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge | Tok::EqEq | Tok::NotEq) {
+            let line = self.line();
+            let op = self.bump();
+            let rhs = self.parse_add()?;
+            let ctx = format!("line {line}: comparison {}", op.describe());
+            all &= compare_vals(&op, &lhs, &rhs, &ctx)?;
+            lhs = rhs;
+        }
+        Ok(Val::Bool(all))
+    }
+
     fn parse_add(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_mul()?;
         while matches!(self.peek(), Tok::Plus | Tok::Minus) {
@@ -1651,8 +1868,8 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: '+' requires two numbers or two lists"));
                 }
                 (op, l, r) => {
-                    let a = l.as_num(&ctx)?;
-                    let b = r.as_num(&ctx)?;
+                    let a = l.as_arith_num(&ctx)?;
+                    let b = r.as_arith_num(&ctx)?;
                     let v = if op == Tok::Plus { a + b } else { a - b };
                     Val::Num(check_finite(v, &ctx)?)
                 }
@@ -1671,8 +1888,8 @@ impl<'a> Parser<'a> {
             let op = self.bump();
             let rhs = self.parse_unary()?;
             let ctx = format!("line {line}: arithmetic");
-            let a = lhs.as_num(&ctx)?;
-            let b = rhs.as_num(&ctx)?;
+            let a = lhs.as_arith_num(&ctx)?;
+            let b = rhs.as_arith_num(&ctx)?;
             let r = match op {
                 Tok::Star => a * b,
                 Tok::Slash => a / b,
@@ -1845,6 +2062,9 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// `[body for a in xs for b in ys if cond ...]`: any number of `for` and `if` clauses, read left
+    /// to right as nested loops and filters (as in Python). A later clause may use an earlier loop's
+    /// variables, so each clause's list is evaluated afresh on every pass of the loops outside it.
     fn parse_list_comp(
         &mut self,
         body_start: usize,
@@ -1855,8 +2075,107 @@ impl<'a> Parser<'a> {
         if body_start == for_pos {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
-        self.pos = for_pos + 1; // past 'for'
-        let (var_names, unpack) = self.parse_comp_targets(&ctx)?;
+        // The clauses: each top-level `for` / `if` keyword up to the closing `]`.
+        let mut clauses: Vec<usize> = Vec::new();
+        let mut end = None;
+        let (mut p_depth, mut b_depth) = (0usize, 0usize);
+        let mut k = for_pos;
+        while k < self.toks.len() {
+            match &self.toks[k].0 {
+                Tok::Eof => break,
+                Tok::LParen => p_depth += 1,
+                Tok::RParen => p_depth = p_depth.saturating_sub(1),
+                Tok::LBracket => b_depth += 1,
+                Tok::RBracket if b_depth == 0 && p_depth == 0 => {
+                    end = Some(k);
+                    break;
+                }
+                Tok::RBracket => b_depth -= 1,
+                Tok::Ident(s) if p_depth == 0 && b_depth == 0 && (s == "for" || s == "if") => clauses.push(k),
+                _ => {}
+            }
+            k += 1;
+        }
+        let end = end.ok_or_else(|| format!("{ctx}: missing ']'"))?;
+
+        // Every loop variable, so each can be put back as it was once the comprehension is done.
+        let mut names: Vec<String> = Vec::new();
+        for &c in &clauses {
+            if matches!(&self.toks[c].0, Tok::Ident(s) if s == "for") {
+                self.pos = c + 1;
+                let (vs, _) = self.parse_comp_targets(&ctx)?;
+                for v in vs {
+                    if !names.contains(&v) {
+                        names.push(v);
+                    }
+                }
+            }
+        }
+        let prev_vars: Vec<(String, Option<Val>)> =
+            names.iter().map(|n| (n.clone(), self.vars.get(n).cloned())).collect();
+
+        let mut out = Vec::new();
+        let res = self.comp_clauses(&clauses, 0, end, body_start, &ctx, &mut out);
+
+        for (name, prev) in prev_vars {
+            match prev {
+                Some(v) => {
+                    self.vars.insert(name, v);
+                }
+                None => {
+                    self.vars.remove(&name);
+                }
+            }
+        }
+        self.pos = end + 1;
+        res?;
+        Ok(Val::List(out))
+    }
+
+    /// Runs clause `ci` (a `for` or an `if`) and the clauses after it; past the last, evaluates the body.
+    fn comp_clauses(
+        &mut self,
+        clauses: &[usize],
+        ci: usize,
+        end: usize,
+        body_start: usize,
+        ctx: &str,
+        out: &mut Vec<Val>,
+    ) -> Result<(), String> {
+        let Some(&at) = clauses.get(ci) else {
+            self.pos = body_start;
+            let item = self.parse_pipe()?;
+            if self.pos != clauses[0] {
+                return Err(format!(
+                    "line {}: unexpected {} before 'for' in list comprehension",
+                    self.line(),
+                    self.peek().describe()
+                ));
+            }
+            out.push(item);
+            return Ok(());
+        };
+        let stop = clauses.get(ci + 1).copied().unwrap_or(end);
+        let clause_end = |this: &Self, what: &str| -> Result<(), String> {
+            if this.pos != stop {
+                return Err(format!("{ctx}: unexpected {} after the {what}", this.peek().describe()));
+            }
+            Ok(())
+        };
+        if matches!(&self.toks[at].0, Tok::Ident(s) if s == "if") {
+            self.pos = at + 1;
+            if self.pos == stop {
+                return Err(format!("{ctx}: missing condition after 'if'"));
+            }
+            let cond = self.parse_pipe()?;
+            clause_end(self, "'if' condition")?;
+            if cond.as_bool(&format!("{ctx}: 'if' condition"))? {
+                self.comp_clauses(clauses, ci + 1, end, body_start, ctx, out)?;
+            }
+            return Ok(());
+        }
+        self.pos = at + 1;
+        let (var_names, unpack) = self.parse_comp_targets(ctx)?;
         match self.bump() {
             Tok::Ident(ref s) if s == "in" => {}
             other => {
@@ -1872,63 +2191,33 @@ impl<'a> Parser<'a> {
         {
             self.bump(); // "range"
             let (r_pos, r_kw) = self.parse_call_args()?;
-            self.expect(&Tok::RBracket)?;
-            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
+            clause_end(self, "range(...)")?;
+            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, ctx)?
         } else {
             let iter_val = self.parse_pipe()?;
-            self.expect(&Tok::RBracket)?;
-            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
+            clause_end(self, "loop's list")?;
+            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, ctx)?
         };
-        let after_bracket = self.pos;
-
-        let prev_vars: Vec<(String, Option<Val>)> = var_names
-            .iter()
-            .map(|n| (n.clone(), self.vars.get(n).cloned()))
-            .collect();
         let item_count = items.len();
-        let eval_res: Result<Vec<Val>, String> = (|| {
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.into_iter().enumerate() {
-                self.comp_steps += 1;
-                if self.comp_steps > MAX_TOTAL_COMP_STEPS {
-                    return Err(format!(
-                        "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
-                    ));
-                }
-                if !unpack {
-                    self.vars.insert(var_names[0].clone(), item);
-                } else {
-                    let values = pipe_expr::unpack_comp_item(item, var_names.len(), idx, item_count, &ctx)?;
-                    for (name, v) in var_names.iter().zip(values) {
-                        self.vars.insert(name.clone(), v);
-                    }
-                }
-                self.pos = body_start;
-                let item_val = self.parse_pipe()?;
-                if self.pos != for_pos {
-                    return Err(format!(
-                        "line {}: unexpected {} before 'for' in list comprehension",
-                        self.line(),
-                        self.peek().describe()
-                    ));
-                }
-                out.push(item_val);
+        for (idx, item) in items.into_iter().enumerate() {
+            self.comp_steps += 1;
+            if self.comp_steps > self.max_comp_steps {
+                return Err(format!(
+                    "{ctx}: total list comprehension iterations exceed limit ({}); raise it with limits(comp_steps=N), up to {LIMITS_CEILING}",
+                    self.max_comp_steps
+                ));
             }
-            Ok(out)
-        })();
-
-        for (name, prev) in prev_vars {
-            match prev {
-                Some(v) => {
-                    self.vars.insert(name, v);
-                }
-                None => {
-                    self.vars.remove(&name);
+            if !unpack {
+                self.vars.insert(var_names[0].clone(), item);
+            } else {
+                let values = pipe_expr::unpack_comp_item(item, var_names.len(), idx, item_count, ctx)?;
+                for (name, v) in var_names.iter().zip(values) {
+                    self.vars.insert(name.clone(), v);
                 }
             }
+            self.comp_clauses(clauses, ci + 1, end, body_start, ctx, out)?;
         }
-        self.pos = after_bracket;
-        Ok(Val::List(eval_res?))
+        Ok(())
     }
 
     /// Loop targets after `for`: `x`, `x, z`, `(x, z)`, `(x, z,)` or `(x,)`.
@@ -1991,9 +2280,10 @@ impl<'a> Parser<'a> {
             ));
         }
         self.macro_calls += 1;
-        if self.macro_calls > MAX_MACRO_CALLS {
+        if self.macro_calls > self.max_macro_calls {
             return Err(format!(
-                "{ctx}: total macro calls exceed limit ({MAX_MACRO_CALLS})"
+                "{ctx}: total macro calls exceed limit ({}); raise it with limits(macro_calls=N), up to {LIMITS_CEILING}",
+                self.max_macro_calls
             ));
         }
         if pos.len() > mdef.params.len() {
@@ -2474,6 +2764,28 @@ impl<'a> Parser<'a> {
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
                 }
+                return Ok(Val::Bool(true));
+            }
+            "limits" => {
+                // `limits(macro_calls=N, comp_steps=N)`: raise this evaluation's budgets (never lower
+                // them below the defaults, never above LIMITS_CEILING).
+                let read = |key: &str, i: usize, default: usize| -> Result<usize, String> {
+                    match kw.get(key).or_else(|| pos.get(i)) {
+                        None => Ok(default),
+                        Some(v) => {
+                            let n = whole_count_named(v.as_num(&ctx)?, key, &ctx)?;
+                            if n > LIMITS_CEILING {
+                                return Err(format!("{ctx}: {key}={n} is above the ceiling ({LIMITS_CEILING})"));
+                            }
+                            Ok(n.max(default))
+                        }
+                    }
+                };
+                if pos.is_empty() && kw.is_empty() {
+                    return Err(format!("{ctx}: give macro_calls=N and/or comp_steps=N"));
+                }
+                self.max_macro_calls = read("macro_calls", 0, self.max_macro_calls)?;
+                self.max_comp_steps = read("comp_steps", 1, self.max_comp_steps)?;
                 return Ok(Val::Bool(true));
             }
             "units" | "unit" => {
@@ -4420,6 +4732,8 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         depth: 0,
         stmts: 0,
         comp_steps: 0,
+        max_comp_steps: MAX_TOTAL_COMP_STEPS,
+        max_macro_calls: MAX_MACRO_CALLS,
         join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,
